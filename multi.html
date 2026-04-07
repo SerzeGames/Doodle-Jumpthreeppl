@@ -1227,6 +1227,7 @@ function loop(ts) {
 // ══════════════════════════════════════════
 const LOBBY_PREFIX = 'doodlejump3-';
 const NUM_ROOMS = 10;
+const MAX_PLAYERS = 3;
 
 let connected = false;
 
@@ -1434,57 +1435,96 @@ function startSearch() {
 }
 
 function tryMatchmaking() {
-  // Strategy: try to JOIN each room 0..NUM_ROOMS-1 in parallel.
-  // If none respond in 4 seconds, HOST a random room and wait.
-  // This ensures: first player hosts, second player joins.
+  // 🎯 Objectif :
+  // 1. Essayer de rejoindre une room existante
+  // 2. Sinon devenir host
 
   const myId = LOBBY_PREFIX + 'p-' + Math.random().toString(36).substr(2, 8);
   peer = new Peer(myId);
 
   peer.on('error', (err) => {
     console.warn('Peer error:', err);
-    if(err.type === 'peer-unavailable') return; // expected when probing rooms
+    if (err.type === 'peer-unavailable') return; // normal pendant les tests de rooms
   });
 
   peer.on('open', () => {
     console.log('My peer ID:', peer.id);
-    // Phase 1: Try to join existing rooms
-    let joined = false;
-    let attempts = 0;
 
-    for(let i = 0; i < NUM_ROOMS; i++) {
+    let joined = false;
+
+    for (let i = 0; i < NUM_ROOMS; i++) {
       const roomId = LOBBY_PREFIX + 'room-' + i;
       const c = peer.connect(roomId, { reliable: true });
 
+      // 🔧 Setup de la connexion (UNE seule fois)
+      const setupConn = () => {
+        // ✅ réception des messages (CRUCIAL)
+        c.on('data', (d) => onData(d, c));
+
+        c.on('close', () => {
+          console.log('Disconnected from host');
+          connected = false;
+        });
+      };
+
       c.on('open', () => {
-        if(joined || connected) { try{c.close();}catch(e){} return; }
+        if (joined || connected) {
+          try { c.close(); } catch (e) {}
+          return;
+        }
+
         joined = true;
         connected = true;
         isHost = false;
-        const rp = { conn:c, pseudo:'Hôte', skinId:'classic', playerImg:skinImages['classic'], shootImg:skinShootImages['classic'], data:makeDefaultData(), dead:false, pts:0, readyForNext:false, spectating:false, _wasJumping:false, _ready:false };
+
+        const rp = {
+          conn: c,
+          pseudo: 'Hôte',
+          skinId: 'classic',
+          playerImg: skinImages['classic'],
+          shootImg: skinShootImages['classic'],
+          data: makeDefaultData(),
+          dead: false,
+          pts: 0,
+          readyForNext: false,
+          spectating: false,
+          _wasJumping: false,
+          _ready: false
+        };
+
         conns.push(rp);
+
         console.log('Joined room:', roomId);
+
+        // ✅ très important : initialiser la connexion
+        setupConn();
+
         onConnected();
       });
 
-      c.on('error', () => { /* ignore, room doesn't exist */ });
+      c.on('error', () => {
+        // ignoré → room inexistante
+      });
 
-      // Close failed connections after timeout
+      // ⏱️ fermer les connexions inutiles
       setTimeout(() => {
-        if(!joined && c.open) { try{c.close();}catch(e){} }
+        if (!joined && c.open) {
+          try { c.close(); } catch (e) {}
+        }
       }, 1500);
     }
 
-    // Phase 2: If no room found after 2s, become host
+    // 🏠 Si aucune room trouvée → devenir host
     setTimeout(() => {
-      if(joined || connected) return;
+      if (joined || connected) return;
       becomeHost();
     }, 2000);
   });
 }
 
 function becomeHost() {
-  if(connected) return;
+  if (connected) return;
+
   const roomIndex = Math.floor(Math.random() * NUM_ROOMS);
   const roomId = LOBBY_PREFIX + 'room-' + roomIndex;
 
@@ -1496,48 +1536,100 @@ function becomeHost() {
   });
 
   peer.on('connection', (c) => {
-    if(conns.length >= MAX_PLAYERS - 1) { try{c.close();}catch(e){} return; }
+    if (conns.length >= MAX_PLAYERS - 1) {
+      try { c.close(); } catch (e) {}
+      return;
+    }
+
     isHost = true;
-    const rp = { conn:c, pseudo:'Joueur', skinId:'classic', playerImg:skinImages['classic'], shootImg:skinShootImages['classic'], data:makeDefaultData(), dead:false, pts:0, readyForNext:false, spectating:false, _wasJumping:false, _ready:false };
+
+    const rp = {
+      conn: c,
+      pseudo: 'Joueur',
+      skinId: 'classic',
+      playerImg: skinImages['classic'],
+      shootImg: skinShootImages['classic'],
+      data: makeDefaultData(),
+      dead: false,
+      pts: 0,
+      readyForNext: false,
+      spectating: false,
+      _wasJumping: false,
+      _ready: false
+    };
+
     conns.push(rp);
-    if(!connected) { connected = true; }
+
+    if (!connected) connected = true;
+
     console.log('Player joined, total:', conns.length);
 
     const setupConn = () => {
-      c.on('data', d => onData(d, c));
+      // ✅ Listener UNIQUE
+      c.on('data', (d) => onData(d, c));
+
       c.on('close', () => {
         const p = getOpponentByConn(c);
-        if(p) {
+        if (p) {
           conns = conns.filter(x => x !== p);
+
           showNotification(p.pseudo + ' a quitté la partie');
-          for(const p2 of conns) sendTo(p2, {type:'playerLeft', pseudo:p.pseudo});
-          if(matchActive && conns.length === 0 && !myDead) showResults();
+
+          for (const p2 of conns) {
+            sendTo(p2, { type: 'playerLeft', pseudo: p.pseudo });
+          }
+
+          if (matchActive && conns.length === 0 && !myDead) {
+            showResults();
+          }
         }
       });
-      // If first connection, start the match flow
-      if(conns.length === 1) onConnected();
-      else {
-        // 3rd player joining mid-game: send them current state
-        sendTo(rp, {type:'pseudo', pseudo:myPseudo, skinId:SKINS[currentSkinIndex].id});
-        sendTo(rp, {type:'seed', seed:gameSeed});
-        if(matchActive) {
+
+      // 🎮 Gestion du joueur entrant
+      if (conns.length === 1) {
+        // Premier joueur → démarrage normal
+        onConnected();
+      } else {
+        // Joueur supplémentaire (ex: 3e joueur)
+        sendTo(rp, {
+          type: 'pseudo',
+          pseudo: myPseudo,
+          skinId: SKINS[currentSkinIndex].id
+        });
+
+        sendTo(rp, { type: 'seed', seed: gameSeed });
+
+        if (matchActive) {
           rp.spectating = true;
-          sendTo(rp, {type:'spectate'});
+          sendTo(rp, { type: 'spectate' });
         }
+
         showNotification(rp.pseudo + ' a rejoint la partie');
-        for(const p2 of conns) { if(p2!==rp) sendTo(p2, {type:'playerJoined', pseudo:rp.pseudo, skinId:rp.skinId}); }
+
+        // Informer les autres joueurs
+        for (const p2 of conns) {
+          if (p2 !== rp) {
+            sendTo(p2, {
+              type: 'playerJoined',
+              pseudo: rp.pseudo,
+              skinId: rp.skinId
+            });
+          }
+        }
       }
     };
+
+    // ⚡ Important : gérer open + cas déjà ouvert
     c.on('open', setupConn);
-    if(c.open) setupConn();
+    if (c.open) setupConn();
   });
 
   peer.on('error', (err) => {
     console.warn('Host error:', err);
-    if(err.type === 'unavailable-id') {
-      // Room taken by stale peer, try another
+
+    if (err.type === 'unavailable-id') {
       setTimeout(() => {
-        if(connected) return;
+        if (connected) return;
         peer.destroy();
         becomeHost();
       }, 1500);
